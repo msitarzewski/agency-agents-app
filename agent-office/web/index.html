@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Office</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏢</text></svg>">
+  <link rel="stylesheet" href="office.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">🏢</span>
+      <div>
+        <h1>Agent Office</h1>
+        <p class="sub"><span id="headcount">–</span> agents from agency-agents · streaming over <abbr title="Agent–User Interaction Protocol">AG-UI</abbr></p>
+      </div>
+    </div>
+    <div class="top-right">
+      <span id="mode" class="mode-badge" title="">connecting…</span>
+      <button id="theme" class="icon-btn" type="button" aria-label="Toggle theme" title="Toggle theme">◐</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="floor" aria-label="Office floor">
+      <section class="project-room" aria-live="polite">
+        <div class="room-head">
+          <h2>Project room</h2>
+          <span id="phase" class="phase" data-phase="idle">idle</span>
+        </div>
+        <div class="lead-row">
+          <div id="lead" class="lead-seat">
+            <span class="avatar lead-avatar" aria-hidden="true">🎛️</span>
+            <div>
+              <div class="lead-name">Agents Orchestrator</div>
+              <div id="lead-status" class="lead-status">Waiting for a brief</div>
+            </div>
+          </div>
+          <p id="plan" class="plan"></p>
+        </div>
+        <div id="seats" class="seats">
+          <p class="empty">Send a brief. The orchestrator will pull a team off the floor and they'll work it here.</p>
+        </div>
+      </section>
+
+      <section class="floor-plan">
+        <div class="floor-head">
+          <h2>Floor</h2>
+          <input id="find" class="find" type="search" placeholder="Find an agent…" aria-label="Find an agent">
+        </div>
+        <div id="rooms" class="rooms"></div>
+      </section>
+    </section>
+
+    <aside class="side" aria-label="Conversation">
+      <div id="thread" class="thread">
+        <div class="hello">
+          <p><strong>Give the office a brief.</strong> The orchestrator staffs it from the catalog, the team works in parallel, and the lead writes up the result.</p>
+          <div class="examples">
+            <button type="button" class="chip">Plan the launch of a habit-tracking mobile app</button>
+            <button type="button" class="chip">Harden our REST API before a security audit</button>
+            <button type="button" class="chip">Design an onboarding flow for a B2B analytics tool</button>
+          </div>
+        </div>
+      </div>
+      <form id="composer" class="composer">
+        <textarea id="input" rows="3" placeholder="What should the office work on?" aria-label="Brief"></textarea>
+        <div class="composer-row">
+          <span class="hint">Enter to send · Shift+Enter for a new line</span>
+          <button id="send" type="submit" class="send">Send</button>
+        </div>
+      </form>
+      <details class="events">
+        <summary>AG-UI event stream <span id="event-count" class="count">0</span></summary>
+        <ol id="event-log" class="event-log"></ol>
+      </details>
+    </aside>
+  </main>
+
+  <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+  <script src="office.js"></script>
+</body>
+</html>
