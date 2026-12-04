@@ -1,1 +1,11 @@
 *.svelte diff
+
+# The Hermes router plugin scaffold is vendored BYTE-FOR-BYTE from the
+# installed plugin (src-tauri/src/install/hermes_plugin_scaffold/). Its
+# `__init__.py` and `plugin.yaml` carry CRLF line endings on the machine that
+# generated them, and the app asserts byte-parity against them at install
+# time. Git's default `core.autocrlf` normalization would rewrite them to LF
+# on commit and silently break that guarantee on a fresh clone — so these
+# paths are marked `-text` (stored verbatim, no EOL conversion) and `binary`
+# (no diff, no CRLF guessing).
+src-tauri/src/install/hermes_plugin_scaffold/** -text binary

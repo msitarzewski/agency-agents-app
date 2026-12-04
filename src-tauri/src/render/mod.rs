@@ -17,6 +17,7 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::AppError;
@@ -233,6 +234,131 @@ fn unsupported(tool: &str) -> AppError {
     }
 }
 
+// ---------- Hermes router plugin ----------
+
+/// One agent's entry in the Hermes router plugin's `data/agents.json` roster.
+///
+/// The Hermes integration is NOT a per-agent file: the app installs ONE plugin
+/// whose roster is a JSON array of these entries, and the plugin's search /
+/// inspect / load / delegate tools read that array at runtime. The shape
+/// mirrors the upstream `scripts/build-hermes-plugin.py#parse_agent` output
+/// (the reference the installed plugin was generated from) so an entry written
+/// by this app is byte-compatible with one written by the catalog's own
+/// builder script.
+///
+/// Key order is part of the contract — the upstream builder emits the keys in
+/// exactly this order — so the struct fields are declared in that order and
+/// the whole struct is serialized with `serde_json` (whose `preserve_order`
+/// feature keeps map keys stable too).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HermesRosterEntry {
+    /// `slugify(frontmatter.name)` — the plugin's primary key.
+    pub slug: String,
+    /// Frontmatter `name`.
+    pub name: String,
+    /// Frontmatter `description`.
+    pub description: String,
+    /// The agent's division (the catalog directory it lives in).
+    pub division: String,
+    /// Frontmatter `color` (named or hex); empty string when unset.
+    pub color: String,
+    /// Frontmatter `emoji`; empty string when unset.
+    pub emoji: String,
+    /// Frontmatter `vibe`; empty string when unset.
+    pub vibe: String,
+    /// Path of the agent's `.md` relative to the catalog root, e.g.
+    /// `"marketing/marketing-email-strategist.md"`.
+    pub source_path: String,
+    /// The markdown persona body.
+    pub body: String,
+}
+
+/// Build the roster entry for one agent.
+///
+/// `source_path` is the agent's path relative to the catalog root, which the
+/// upstream builder renders as a POSIX-style path (`division/<file>.md`). The
+/// upstream script emits whatever `Path.relative_to` yields on the host OS,
+/// which on Windows is backslash-separated — but the plugin only ever uses
+/// this string for display, so the app emits the portable `/` form.
+fn hermes_roster_entry(agent: &Agent, raw_source: &str) -> HermesRosterEntry {
+    let name = source_field(raw_source, "name");
+    let file_name = format!("{}.md", agent.slug);
+    HermesRosterEntry {
+        slug: hermes_roster_slug(raw_source),
+        name,
+        description: source_field(raw_source, "description"),
+        division: agent.category.clone(),
+        color: source_field(raw_source, "color"),
+        emoji: source_field(raw_source, "emoji"),
+        vibe: source_field(raw_source, "vibe"),
+        source_path: format!("{}/{}", agent.category, file_name),
+        body: hermes_body(raw_source),
+    }
+}
+
+/// The roster slug for an agent — `slugify(frontmatter.name)`.
+///
+/// This is the plugin's primary key, and it is NOT the catalog's filename
+/// stem: `marketing/marketing-email-strategist.md` is keyed
+/// `email-marketing-strategist` in the roster. Callers that look an agent up
+/// in the roster must use this, not `Agent::slug`.
+pub fn hermes_roster_slug(raw_source: &str) -> String {
+    slugify(&source_field(raw_source, "name"))
+}
+
+/// The body region as the Hermes roster stores it: everything after the
+/// closing frontmatter fence, with LEADING blank lines stripped and the
+/// trailing newline kept.
+///
+/// This differs from [`source_body`] (the `convert.sh`-parity body, which
+/// strips trailing newlines) because the roster mirrors the upstream builder's
+/// `body = text.split("---\n", 2)[2].lstrip("\n")` — a display/prompt payload,
+/// not a byte-compared file.
+fn hermes_body(source: &str) -> String {
+    // The body starts after the SECOND `---` fence line (the first opens the
+    // frontmatter). Walk lines so a `---` inside the body can't be mistaken
+    // for the closing fence.
+    let mut fences = 0usize;
+    let mut offset = 0usize;
+    for line in source.split_inclusive('\n') {
+        let is_fence = line.trim_end_matches(['\r', '\n']) == "---";
+        offset += line.len();
+        if is_fence {
+            fences += 1;
+            if fences == 2 {
+                break;
+            }
+        }
+    }
+    if fences < 2 {
+        return String::new(); // no frontmatter → no body
+    }
+    // Strip the blank lines between the fence and the body (`lstrip("\n")`).
+    let mut rest = &source[offset..];
+    loop {
+        let next = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'));
+        match next {
+            Some(r) => rest = r,
+            None => break,
+        }
+    }
+    rest.to_string()
+}
+
+/// Serialize a roster entry to the canonical JSON text the plugin's
+/// `data/agents.json` stores. Pretty-printed with two-space indent and a
+/// trailing newline, matching the upstream builder's
+/// `json.dumps(agents, ensure_ascii=False, indent=2) + "\n"`.
+pub fn hermes_entry_json(entry: &HermesRosterEntry) -> Result<String, AppError> {
+    let mut s = serde_json::to_string_pretty(entry).map_err(|e| AppError::Internal {
+        message: format!("serialize Hermes roster entry: {e}"),
+    })?;
+    s.push('\n');
+    Ok(s)
+}
+
 /// Render the file content for `tool` from `agent` (+ the raw corpus `.md`
 /// source, used verbatim by identity tools). Deterministic.
 pub fn render(_agent: &Agent, raw_source: &str, tool: &str) -> Result<String, AppError> {
@@ -331,6 +457,15 @@ pub fn render(_agent: &Agent, raw_source: &str, tool: &str) -> Result<String, Ap
             desc = yaml_quote(&description),
             color = resolve_opencode_color(&source_field(raw_source, "color")),
         ),
+
+        // Hermes router plugin: NOT a per-agent file. The plugin keeps its
+        // roster in ONE `data/agents.json` array; this renderer emits the
+        // single agent's roster ENTRY (the object), which the installer upserts
+        // into that shared array. The body is the persona markdown (the
+        // plugin's `load`/`delegate` tools splice it into the prompt).
+        Some("hermes-router-plugin") => {
+            hermes_entry_json(&hermes_roster_entry(_agent, raw_source))?
+        }
 
         // No format (recognized-only) or an unknown renderer ⇒ not installable.
         _ => return Err(unsupported(tool)),
@@ -945,5 +1080,150 @@ mod tests {
             dests("cursor", "x", home, Some(proj)).unwrap()[0],
             proj.join(".cursor/rules/x.mdc")
         );
+    }
+
+    // ---------- Hermes router plugin ----------
+
+    /// The Hermes roster entry must have exactly the shape the installed
+    /// plugin's `data/agents.json` uses — the same nine keys, in the same
+    /// order. The upstream builder (`build-hermes-plugin.py#parse_agent`) is
+    /// the reference; the installed plugin was generated from it.
+    const HERMES_ENTRY_KEYS: [&str; 9] = [
+        "slug",
+        "name",
+        "description",
+        "division",
+        "color",
+        "emoji",
+        "vibe",
+        "source_path",
+        "body",
+    ];
+
+    #[test]
+    fn hermes_render_emits_a_roster_entry_with_the_installed_shape() {
+        let out = render(&agent(), raw(), "hermes").unwrap();
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let obj = value.as_object().expect("a roster entry is an object");
+        let keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            HERMES_ENTRY_KEYS.to_vec(),
+            "key set + order must match"
+        );
+        assert_eq!(obj["slug"], "frontend-developer");
+        assert_eq!(obj["name"], "Frontend Developer");
+        assert_eq!(obj["description"], "Builds UIs.");
+        assert_eq!(obj["division"], "engineering");
+        assert_eq!(obj["color"], "blue");
+        assert_eq!(obj["emoji"], "🎨");
+        assert_eq!(obj["vibe"], "Ships pixels.");
+        assert_eq!(obj["source_path"], "engineering/frontend-developer.md");
+        assert!(obj["body"]
+            .as_str()
+            .unwrap()
+            .contains("You are a frontend dev."));
+        // Pretty JSON with a trailing newline, like the upstream builder's
+        // `json.dumps(..., indent=2) + "\n"`.
+        assert!(out.starts_with("{\n  \"slug\""), "{out}");
+        assert!(out.ends_with("}\n"), "{out}");
+    }
+
+    #[test]
+    fn hermes_render_is_deterministic() {
+        let a = render(&agent(), raw(), "hermes").unwrap();
+        let b = render(&agent(), raw(), "hermes").unwrap();
+        assert_eq!(a, b, "the hermes render must be deterministic");
+    }
+
+    /// The renderer must produce an entry that is STRUCTURALLY identical to
+    /// the one the real installed plugin holds — same keys, same values —
+    /// for the same agent. Key ORDER is compared too, because the upstream
+    /// builder emits a fixed order and the plugin's consumers don't care,
+    /// but a byte-stable file does.
+    ///
+    /// The fixture is a verbatim copy of the `email-marketing-strategist`
+    /// entry from the installed plugin's `data/agents.json`, and the `.md` is
+    /// the corpus file it was built from.
+    #[test]
+    fn hermes_render_matches_the_installed_plugin_entry() {
+        let md = include_str!("../../tests/fixtures/hermes/email-marketing-strategist.md");
+        let expected: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/hermes/email-marketing-strategist.entry.json"
+        ))
+        .unwrap();
+
+        // The corpus file is `marketing/marketing-email-strategist.md`, so the
+        // agent's category is `marketing` and its filename slug is
+        // `marketing-email-strategist` — the roster slug is the NAME slug.
+        let agent = Agent {
+            slug: "marketing-email-strategist".into(),
+            name: "Email Marketing Strategist".into(),
+            description: expected["description"].as_str().unwrap().to_string(),
+            category: "marketing".into(),
+            emoji: Some(expected["emoji"].as_str().unwrap().to_string()),
+            color: Some(expected["color"].as_str().unwrap().to_string()),
+            vibe: Some(expected["vibe"].as_str().unwrap().to_string()),
+            body: String::new(),
+        };
+
+        let out = render(&agent, md, "hermes").unwrap();
+        let actual: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+        assert_eq!(
+            actual["slug"], expected["slug"],
+            "the roster slug is the name slug, not the filename"
+        );
+        assert_eq!(actual["name"], expected["name"]);
+        assert_eq!(actual["description"], expected["description"]);
+        assert_eq!(actual["division"], expected["division"]);
+        assert_eq!(actual["color"], expected["color"]);
+        assert_eq!(actual["emoji"], expected["emoji"]);
+        assert_eq!(actual["vibe"], expected["vibe"]);
+        assert_eq!(
+            actual["body"], expected["body"],
+            "the persona body must match the installed plugin's entry byte for byte"
+        );
+        // `source_path` is the corpus-relative path; the installed entry was
+        // generated on Windows, so its separator differs — compare the path
+        // components, not the separator.
+        let actual_path = actual["source_path"].as_str().unwrap();
+        let expected_path = expected["source_path"].as_str().unwrap();
+        let normalize = |p: &str| p.replace('\\', "/");
+        assert_eq!(normalize(actual_path), normalize(expected_path));
+        // Same key set + order as the installed entry.
+        let actual_keys: Vec<&str> = actual
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        let expected_keys: Vec<&str> = expected
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        assert_eq!(actual_keys, expected_keys);
+    }
+
+    #[test]
+    fn hermes_roster_slug_is_the_name_slug_not_the_filename() {
+        let md = include_str!("../../tests/fixtures/hermes/email-marketing-strategist.md");
+        assert_eq!(hermes_roster_slug(md), "email-marketing-strategist");
+        assert_eq!(hermes_roster_slug(raw()), "frontend-developer");
+    }
+
+    #[test]
+    fn hermes_body_strips_leading_blank_lines_and_keeps_the_rest() {
+        // The upstream builder stores `text.split("---\n", 2)[2].lstrip("\n")`:
+        // leading blank lines go, the trailing newline stays.
+        let src = "---\nname: X\n---\n\n\n# Body\nline\n";
+        assert_eq!(hermes_body(src), "# Body\nline\n");
+        // A `---` inside the body is a horizontal rule, not a fence.
+        let src = "---\nname: X\n---\n\nabove\n---\n\nbelow\n";
+        assert_eq!(hermes_body(src), "above\n---\n\nbelow\n");
+        // No frontmatter → no body.
+        assert_eq!(hermes_body("# Just a README\n"), "");
     }
 }
