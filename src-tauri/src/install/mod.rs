@@ -31,6 +31,235 @@ use crate::util::process::headless_tokio_command;
 /// Cap on an installed agent file we read back during reconciliation.
 const MAX_INSTALLED_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Cap on the Hermes plugin's shared roster file. It holds one entry per
+/// installed agent (persona bodies included), so it grows with the roster —
+/// but it stays far below the agent-file cap.
+const MAX_ROSTER_BYTES: u64 = 64 * 1024 * 1024;
+
+// ---------- Hermes router plugin scaffold ----------
+
+/// The plugin's manifest, vendored byte-for-byte from the installed plugin.
+const HERMES_PLUGIN_YAML: &str = include_str!("hermes_plugin_scaffold/plugin.yaml");
+/// The plugin's Python entry point, vendored byte-for-byte from the
+/// installed plugin.
+const HERMES_PLUGIN_INIT_PY: &str = include_str!("hermes_plugin_scaffold/__init__.py");
+
+/// The plugin's roster file — the shared JSON array of agent entries.
+const HERMES_ROSTER_FILE: &str = "agents.json";
+
+/// True when `tool` installs as a router PLUGIN rather than as per-agent
+/// files: one plugin directory holding a shared roster, not N rendered
+/// files. Sourced from the registry's `installKind`.
+fn tool_is_plugin_kind(tool: &str) -> bool {
+    registry::get(tool)
+        .map(|m| m.is_plugin_kind())
+        .unwrap_or(false)
+}
+
+// ---------- Hermes router plugin: shared roster ----------
+
+/// The roster's JSON array, parsed leniently.
+///
+/// A missing roster file is NOT an error — it means "no agents installed
+/// yet", which is the state the plugin boots in. A malformed file IS an
+/// error: we must not silently discard a user's roster.
+async fn read_roster(path: &Path) -> Result<Vec<serde_json::Value>, AppError> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(AppError::Io {
+                message: format!("read plugin roster {}: {e}", path.display()),
+            })
+        }
+    };
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The roster is agent-authored data (one persona body per entry), so it
+    // gets a read cap like any other file we parse.
+    if bytes.len() as u64 > MAX_ROSTER_BYTES {
+        return Err(AppError::Io {
+            message: format!(
+                "{} is {} bytes, exceeds cap of {}",
+                path.display(),
+                bytes.len(),
+                MAX_ROSTER_BYTES
+            ),
+        });
+    }
+    serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).map_err(|e| AppError::Io {
+        message: format!("parse plugin roster {}: {e}", path.display()),
+    })
+}
+
+/// Write the roster back as pretty JSON with a trailing newline — the same
+/// shape the upstream builder emits, so the file stays diff-friendly and
+/// round-trips through the catalog's own tooling.
+fn roster_bytes(roster: &[serde_json::Value]) -> Result<Vec<u8>, AppError> {
+    let mut bytes = serde_json::to_vec_pretty(roster).map_err(|e| AppError::Io {
+        message: format!("serialize plugin roster: {e}"),
+    })?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Upsert one agent's roster entry, returning the new roster's bytes.
+///
+/// The entry is keyed by its roster slug (`slugify(frontmatter.name)`), so
+/// re-installing the same agent replaces its entry in place and leaves every
+/// other entry — and their order — untouched.
+///
+/// Returns the bytes rather than writing them so the caller can back up the
+/// pre-write file first (the roster is shared: rewriting it destroys every
+/// other agent's entry bytes as they were).
+async fn roster_bytes_with_upsert(
+    roster_path: &Path,
+    entry: &serde_json::Value,
+    slug: &str,
+) -> Result<Vec<u8>, AppError> {
+    let mut roster = read_roster(roster_path).await?;
+    match roster.iter().position(|e| {
+        e.get("slug")
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| s == slug)
+    }) {
+        Some(index) => roster[index] = entry.clone(),
+        None => roster.push(entry.clone()),
+    }
+    roster_bytes(&roster)
+}
+
+/// Remove one agent's roster entry, returning the new roster's bytes.
+///
+/// `None` means the entry wasn't there — nothing to rewrite.
+async fn roster_bytes_without(roster_path: &Path, slug: &str) -> Result<Option<Vec<u8>>, AppError> {
+    let mut roster = read_roster(roster_path).await?;
+    let before = roster.len();
+    roster.retain(|e| {
+        !e.get("slug")
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| s == slug)
+    });
+    if roster.len() == before {
+        return Ok(None); // nothing to remove — the entry was already gone
+    }
+    Ok(Some(roster_bytes(&roster)?))
+}
+
+/// The roster entry for `slug` in `roster`, if present.
+fn roster_entry<'a>(roster: &'a [serde_json::Value], slug: &str) -> Option<&'a serde_json::Value> {
+    roster.iter().find(|e| {
+        e.get("slug")
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| s == slug)
+    })
+}
+
+/// The hash of ONE agent's entry inside a plugin's shared roster file.
+///
+/// The roster is shared by every agent in the tool, so the whole-file hash is
+/// useless for reconciliation: writing one agent's entry changes the file's
+/// bytes for everyone. This extracts THIS row's entry and hashes it, so two
+/// agents sharing one destination reconcile independently.
+///
+/// The entry is found by its roster slug (`slugify(name)`) — falling back to
+/// the catalog filename embedded in `source_path` — so a roster written by the
+/// catalog's own builder script (which keys on the name-slug and stores a
+/// platform-specific separator in `source_path`) is matched too.
+///
+/// `None` means "this row's entry is not in the roster" — the file may exist
+/// with other agents in it, but THIS agent's entry is gone.
+async fn plugin_entry_disk_hash(
+    roster_path: &Path,
+    corpus_slug: &str,
+    roster_slug: Option<&str>,
+) -> Option<String> {
+    let roster = read_roster(roster_path).await.ok()?;
+    let entry = roster_slug
+        .and_then(|slug| roster_entry(&roster, slug))
+        .or_else(|| {
+            // Fall back to the catalog filename the entry was built from.
+            roster.iter().find(|e| {
+                e.get("source_path")
+                    .and_then(|p| p.as_str())
+                    .is_some_and(|p| {
+                        let stem = p
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or(p)
+                            .trim_end_matches(".md");
+                        stem == corpus_slug
+                    })
+            })
+        })?;
+    Some(plugin_entry_hash(entry))
+}
+
+/// The hash a ledger row records for one agent — the hash of the agent's
+/// rendered output under the tool's install model.
+///
+/// For per-agent tools that's the hash of the rendered FILE. For plugin-kind
+/// tools (Hermes) it's the hash of the agent's roster ENTRY (see
+/// [`plugin_entry_hash`]) — the same value reconciliation compares against.
+fn rendered_hash_for(
+    agent: &crate::types::Agent,
+    raw: &str,
+    tool: &str,
+) -> Result<String, AppError> {
+    if !tool_is_plugin_kind(tool) {
+        let (_bytes, hash) = render::render_with_hash(agent, raw, tool)?;
+        return Ok(hash);
+    }
+    let (rendered, _) = render::render_with_hash(agent, raw, tool)?;
+    let entry: serde_json::Value = serde_json::from_str(&rendered).map_err(|e| AppError::Io {
+        message: format!("parse rendered plugin entry: {e}"),
+    })?;
+    Ok(plugin_entry_hash(&entry))
+}
+
+/// The hash that identifies one agent's roster entry — SHA-256 of the
+/// entry's canonical JSON text.
+///
+/// The plugin keeps every agent in ONE shared file, so a whole-file hash
+/// would mark every other agent as "Modified" whenever one entry changed.
+/// Hashing the single entry is what makes two agents sharing one destination
+/// reconcile independently.
+fn plugin_entry_hash(entry: &serde_json::Value) -> String {
+    let canonical = serde_json::to_string(entry).unwrap_or_default();
+    render::sha256_hex(canonical.as_bytes())
+}
+
+/// Bootstrap the plugin scaffold if it isn't there yet.
+///
+/// Writes `plugin.yaml`, `__init__.py` and an empty `data/agents.json` so
+/// the plugin directory is a complete, loadable Hermes plugin from the first
+/// install. Existing files are left alone — a user (or the catalog's own
+/// builder script) may have customised them, and the scaffold is only a
+/// floor, not an authority.
+async fn ensure_plugin_scaffold(plugin_dir: &Path) -> Result<(), AppError> {
+    let data_dir = plugin_dir.join("data");
+    tokio::fs::create_dir_all(&data_dir)
+        .await
+        .map_err(|e| AppError::Io {
+            message: format!("create {}: {e}", data_dir.display()),
+        })?;
+
+    let manifest = plugin_dir.join("plugin.yaml");
+    if !manifest.exists() {
+        atomic_write(&manifest, HERMES_PLUGIN_YAML.as_bytes()).await?;
+    }
+    let entry_point = plugin_dir.join("__init__.py");
+    if !entry_point.exists() {
+        atomic_write(&entry_point, HERMES_PLUGIN_INIT_PY.as_bytes()).await?;
+    }
+    let roster = data_dir.join(HERMES_ROSTER_FILE);
+    if !roster.exists() {
+        atomic_write(&roster, b"[]\n").await?;
+    }
+    Ok(())
+}
+
 // ---------- Ledger persistence ----------
 
 fn ledger_path(app: &AppHandle) -> Result<PathBuf, AppError> {
@@ -290,7 +519,7 @@ fn track_agent_record(
     corpus_version: &str,
     installed_at: &str,
 ) -> Result<InstallRecord, AppError> {
-    let (_bytes, rendered_hash) = render::render_with_hash(agent, raw, tool)?;
+    let rendered_hash = rendered_hash_for(agent, raw, tool)?;
     let paths = candidate_dests(agent, raw, tool, home, project_root)?;
     let primary = paths.iter().find(|p| p.exists()).unwrap_or(&paths[0]);
     Ok(record_for(
@@ -317,6 +546,11 @@ fn candidate_dests(
     home: &Path,
     project_root: Option<&Path>,
 ) -> Result<Vec<PathBuf>, AppError> {
+    // Plugin-kind tools (Hermes) keep every agent in ONE shared roster file,
+    // so there is exactly one destination regardless of the agent's slug.
+    if tool_is_plugin_kind(tool) {
+        return Ok(vec![plugin_roster_path(tool, home, project_root)?]);
+    }
     let mut paths = render::dests(tool, &agent.slug, home, project_root)?;
     let conversion_slug = render::output_slug(agent, raw, tool);
     if conversion_slug != agent.slug {
@@ -327,6 +561,38 @@ fn candidate_dests(
         }
     }
     Ok(paths)
+}
+
+/// The plugin directory for a plugin-kind tool, resolved against the tool's
+/// install base (the per-tool custom path if configured, else the OS home).
+///
+/// Plugin-kind tools are user-scope only, so the registry's `dest.user`
+/// template is the source of truth; the roster lives in its `data/` subdir.
+fn plugin_dir(tool: &str, home: &Path, project_root: Option<&Path>) -> Result<PathBuf, AppError> {
+    let dest = registry::get(tool)
+        .and_then(|m| m.dest.as_ref())
+        .ok_or_else(|| AppError::Io {
+            message: format!("tool '{tool}' has no destination template"),
+        })?;
+    let (templates, root): (&[String], &Path) = match project_root {
+        Some(p) => (&dest.project, p),
+        None => (&dest.user, home),
+    };
+    let template = templates.first().ok_or_else(|| AppError::Io {
+        message: format!("tool '{tool}' has no destination template for this scope"),
+    })?;
+    Ok(root.join(template))
+}
+
+/// The shared roster file inside a plugin-kind tool's plugin directory.
+fn plugin_roster_path(
+    tool: &str,
+    home: &Path,
+    project_root: Option<&Path>,
+) -> Result<PathBuf, AppError> {
+    Ok(plugin_dir(tool, home, project_root)?
+        .join("data")
+        .join(HERMES_ROSTER_FILE))
 }
 
 /// True when the tool's per-agent unit is a directory (`{slug}/LEAF`) rather
@@ -358,6 +624,22 @@ async fn remove_agent_files(
     backup_dir: &Path,
     stamp: &str,
 ) -> Result<(), AppError> {
+    // Plugin-kind tools (Hermes): remove THIS agent's roster entry and leave
+    // the plugin scaffold in place. The plugin stays loadable with an empty
+    // (or partial) roster, which is exactly the state Hermes expects.
+    if tool_is_plugin_kind(tool) {
+        return remove_plugin_entry(
+            agent,
+            raw,
+            tool,
+            home,
+            project_root,
+            ledger_dest,
+            backup_dir,
+            stamp,
+        )
+        .await;
+    }
     let (canonical, _) = render::render_with_hash(agent, raw, tool)?;
     let mut paths = candidate_dests(agent, raw, tool, home, project_root)?;
     if let Some(path) = ledger_dest {
@@ -452,6 +734,24 @@ async fn write_agent_files_to(
     installed_at: &str,
     preferred_dest: Option<&Path>,
 ) -> Result<InstallRecord, AppError> {
+    // Plugin-kind tools (Hermes) don't write per-agent files: they upsert the
+    // agent's entry into the plugin's shared roster. Handled first so the
+    // per-file write path below stays a pure "one file per agent" model.
+    if tool_is_plugin_kind(tool) {
+        return write_plugin_entry(
+            agent,
+            raw,
+            tool,
+            home,
+            project_root,
+            backup_dir,
+            source_hash,
+            body_hash,
+            corpus_version,
+            installed_at,
+        )
+        .await;
+    }
     let (bytes, rendered_hash) = render::render_with_hash(agent, raw, tool)?;
     let mut paths = render::dests(tool, &agent.slug, home, project_root)?;
     // Keep an existing install's filename variant (source slug vs converted
@@ -491,6 +791,98 @@ async fn write_agent_files_to(
         corpus_version,
         installed_at,
     ))
+}
+
+/// Install one agent into a plugin-kind tool's shared roster.
+///
+/// The plugin directory is bootstrapped on first install (scaffold + empty
+/// roster), then the agent's rendered entry is upserted into
+/// `data/agents.json` keyed by its roster slug.
+///
+/// The ledger row's `dest` is the roster file (the ONE physical path every
+/// agent in this tool shares) and its `rendered_hash` is the hash of THIS
+/// agent's entry — not of the whole file. That is what lets reconciliation
+/// tell two agents sharing one destination apart: a change to one entry
+/// doesn't mark the other as modified.
+#[allow(clippy::too_many_arguments)]
+async fn write_plugin_entry(
+    agent: &crate::types::Agent,
+    raw: &str,
+    tool: &str,
+    home: &Path,
+    project_root: Option<&Path>,
+    backup_dir: Option<&Path>,
+    source_hash: &str,
+    body_hash: &str,
+    corpus_version: &str,
+    installed_at: &str,
+) -> Result<InstallRecord, AppError> {
+    let (rendered, _) = render::render_with_hash(agent, raw, tool)?;
+    let entry: serde_json::Value = serde_json::from_str(&rendered).map_err(|e| AppError::Io {
+        message: format!("parse rendered plugin entry: {e}"),
+    })?;
+    let roster_slug = render::hermes_roster_slug(raw);
+
+    let dir = plugin_dir(tool, home, project_root)?;
+    ensure_plugin_scaffold(&dir).await?;
+    let roster_path = dir.join("data").join(HERMES_ROSTER_FILE);
+
+    let new_bytes = roster_bytes_with_upsert(&roster_path, &entry, &roster_slug).await?;
+
+    // Back up the roster before the rewrite (the file is shared by every
+    // agent in this tool, so a rewrite destroys every entry's previous bytes).
+    // A no-op rewrite (identical bytes) leaves no litter.
+    if let Some(bdir) = backup_dir {
+        backup_if_differs(&roster_path, &new_bytes, bdir, installed_at).await?;
+    }
+    atomic_write(&roster_path, &new_bytes).await?;
+
+    Ok(record_for(
+        agent,
+        &roster_path,
+        tool,
+        project_root,
+        plugin_entry_hash(&entry),
+        source_hash,
+        body_hash,
+        corpus_version,
+        installed_at,
+    ))
+}
+
+/// Remove one agent's entry from a plugin-kind tool's shared roster.
+///
+/// The plugin scaffold (manifest + entry point) is deliberately LEFT IN
+/// PLACE: Hermes keeps working with an empty roster, and ripping out the
+/// plugin would disable the other agents' tools for the user. Only the
+/// agent's own entry is removed.
+#[allow(clippy::too_many_arguments)]
+async fn remove_plugin_entry(
+    _agent: &crate::types::Agent,
+    raw: &str,
+    tool: &str,
+    home: &Path,
+    project_root: Option<&Path>,
+    ledger_dest: Option<&Path>,
+    backup_dir: &Path,
+    stamp: &str,
+) -> Result<(), AppError> {
+    let roster_slug = render::hermes_roster_slug(raw);
+    // Prefer the recorded destination (the ledger knows exactly which file we
+    // wrote), falling back to the canonical roster path.
+    let roster_path = match ledger_dest {
+        Some(dest) if dest.exists() => dest.to_path_buf(),
+        _ => plugin_roster_path(tool, home, project_root)?,
+    };
+    if !roster_path.exists() {
+        return Ok(()); // nothing installed — nothing to remove
+    }
+    let Some(new_bytes) = roster_bytes_without(&roster_path, &roster_slug).await? else {
+        return Ok(()); // entry already gone
+    };
+    backup_if_differs(&roster_path, &new_bytes, backup_dir, stamp).await?;
+    atomic_write(&roster_path, &new_bytes).await?;
+    Ok(())
 }
 
 // ---------- Reconciliation core (pure, testable) ----------
@@ -646,9 +1038,19 @@ pub async fn agent_diff(
         .as_ref()
         .or_else(|| candidates.iter().find(|p| p.exists()))
         .unwrap_or(&candidates[0]);
-    let on_disk = match read_capped(dest, MAX_INSTALLED_BYTES).await {
-        Ok(b) => Some(String::from_utf8_lossy(&b).into_owned()),
-        Err(_) => None,
+    // Plugin-kind tools (Hermes) keep every agent in ONE shared roster file,
+    // so the diff must compare THIS agent's entry, not the whole file —
+    // otherwise every agent would look different from every other.
+    let on_disk = if tool_is_plugin_kind(&tool) {
+        let roster_slug = render::hermes_roster_slug(&raw);
+        let roster = read_roster(dest).await.unwrap_or_default();
+        roster_entry(&roster, &roster_slug)
+            .map(|entry| serde_json::to_string_pretty(entry).unwrap_or_default())
+    } else {
+        match read_capped(dest, MAX_INSTALLED_BYTES).await {
+            Ok(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+            Err(_) => None,
+        }
     };
     let differs = on_disk.as_deref() != Some(proposed.as_str());
     Ok(AgentDiff {
@@ -733,7 +1135,23 @@ pub async fn installs_reconcile(
     let mut out = Vec::with_capacity(ledger.len());
     for r in &ledger {
         let dest = PathBuf::from(&r.dest);
-        let disk_hash = if dest.exists() {
+        // Plugin-kind tools (Hermes) keep every agent in ONE shared roster
+        // file, so a whole-file hash would mark EVERY agent Modified
+        // whenever any one entry changed. Hash THIS row's entry instead.
+        let plugin_kind = tool_is_plugin_kind(&r.tool);
+        let disk_hash = if plugin_kind {
+            // The roster is keyed by the agent's name-slug, which the corpus
+            // slug alone doesn't reveal — resolve it from the source when we
+            // can, so the right entry is found.
+            let roster_slug = match corpus.get(&r.slug) {
+                Some(agent) => match corpus::read_source(&app, &agent.category, &r.slug).await {
+                    Ok(raw) => Some(render::hermes_roster_slug(&raw)),
+                    Err(_) => None,
+                },
+                None => None,
+            };
+            plugin_entry_disk_hash(&dest, &r.slug, roster_slug.as_deref()).await
+        } else if dest.exists() {
             read_capped(&dest, MAX_INSTALLED_BYTES)
                 .await
                 .ok()
@@ -755,9 +1173,7 @@ pub async fn installs_reconcile(
         if st == InstallState::Current {
             if let Some(agent) = corpus.get(&r.slug) {
                 let fresh = match corpus::read_source(&app, &agent.category, &r.slug).await {
-                    Ok(raw) => render::render_with_hash(&agent, &raw, &r.tool)
-                        .ok()
-                        .map(|(_, h)| h),
+                    Ok(raw) => rendered_hash_for(&agent, &raw, &r.tool).ok(),
                     Err(_) => None,
                 };
                 if renderer_outdated(st, &r.rendered_hash, fresh.as_deref()) {
@@ -1954,5 +2370,484 @@ mod tests {
         let back: Vec<InstallRecord> = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].tool, "cursor");
+    }
+
+    // ---------- Hermes router plugin ----------
+
+    /// A Hermes agent: the corpus filename is `marketing-email-strategist`,
+    /// the roster slug (the name slug) is `email-marketing-strategist`.
+    fn hermes_agent() -> crate::types::Agent {
+        crate::types::Agent {
+            slug: "marketing-email-strategist".into(),
+            name: "Email Marketing Strategist".into(),
+            description: "Runs email campaigns.".into(),
+            category: "marketing".into(),
+            emoji: Some("📧".into()),
+            color: Some("green".into()),
+            vibe: Some("Turns lists into revenue.".into()),
+            body: String::new(),
+        }
+    }
+
+    fn hermes_raw() -> &'static str {
+        "---\nname: Email Marketing Strategist\ndescription: Runs email campaigns.\ncolor: green\nemoji: 📧\nvibe: Turns lists into revenue.\n---\n# Email Marketing Strategist\n\nYou are an email strategist.\n"
+    }
+
+    /// A second agent sharing the same destination — the case the shared-roster
+    /// hash model exists for.
+    fn hermes_agent_two() -> crate::types::Agent {
+        crate::types::Agent {
+            slug: "seo-analyst".into(),
+            name: "SEO Analyst".into(),
+            description: "Analyses search performance.".into(),
+            category: "marketing".into(),
+            emoji: Some("🔍".into()),
+            color: Some("blue".into()),
+            vibe: None,
+            body: String::new(),
+        }
+    }
+
+    fn hermes_raw_two() -> &'static str {
+        "---\nname: SEO Analyst\ndescription: Analyses search performance.\ncolor: blue\nemoji: 🔍\n---\n# SEO Analyst\n\nYou are an SEO analyst.\n"
+    }
+
+    /// The roster path inside a fake home, mirroring the registry's
+    /// `dest.user` template for Hermes.
+    fn hermes_roster_file(home: &Path) -> PathBuf {
+        home.join(".hermes/plugins/agency-agents-router/data/agents.json")
+    }
+
+    fn hermes_plugin_dir(home: &Path) -> PathBuf {
+        home.join(".hermes/plugins/agency-agents-router")
+    }
+
+    async fn read_roster_at(path: &Path) -> Vec<serde_json::Value> {
+        let bytes = std::fs::read(path).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// The plugin scaffold must be written on first install: manifest, entry
+    /// point and the roster. The manifest + entry point are the exact bytes of
+    /// the plugin the user already has installed.
+    #[tokio::test]
+    async fn hermes_install_bootstraps_the_plugin_scaffold() {
+        let home = tempfile::tempdir().unwrap();
+        write_agent_files(
+            &hermes_agent(),
+            hermes_raw(),
+            "hermes",
+            home.path(),
+            None,
+            None,
+            "src-1",
+            "body-1",
+            "v1",
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+
+        let dir = hermes_plugin_dir(home.path());
+        assert!(dir.join("plugin.yaml").exists(), "manifest written");
+        assert!(dir.join("__init__.py").exists(), "entry point written");
+        let roster = hermes_roster_file(home.path());
+        assert!(roster.exists(), "roster written");
+
+        // Byte-identical to the scaffold vendored from the installed plugin.
+        assert_eq!(
+            std::fs::read(dir.join("plugin.yaml")).unwrap(),
+            HERMES_PLUGIN_YAML.as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(dir.join("__init__.py")).unwrap(),
+            HERMES_PLUGIN_INIT_PY.as_bytes()
+        );
+    }
+
+    /// An install upserts the agent's entry into the shared roster and the
+    /// ledger row points at the roster file (the ONE path every agent in the
+    /// tool shares).
+    #[tokio::test]
+    async fn hermes_install_upserts_an_entry_into_the_shared_roster() {
+        let home = tempfile::tempdir().unwrap();
+        let rec = write_agent_files(
+            &hermes_agent(),
+            hermes_raw(),
+            "hermes",
+            home.path(),
+            None,
+            None,
+            "src-1",
+            "body-1",
+            "v1",
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+
+        let roster_path = hermes_roster_file(home.path());
+        // Compare as paths (not raw strings): the registry's dest template uses
+        // `/` separators, so the recorded string mixes `/` and the platform's
+        // separator — the same shape every other tool's dest has.
+        assert_eq!(PathBuf::from(&rec.dest), roster_path);
+        let roster = read_roster_at(&roster_path).await;
+        assert_eq!(roster.len(), 1);
+        assert_eq!(roster[0]["slug"], "email-marketing-strategist");
+        assert_eq!(roster[0]["division"], "marketing");
+        assert_eq!(
+            roster[0]["source_path"],
+            "marketing/marketing-email-strategist.md"
+        );
+        // The ledger hash is the hash of THIS entry, not of the whole file.
+        assert_eq!(rec.rendered_hash, plugin_entry_hash(&roster[0]));
+    }
+
+    /// Re-installing the same agent updates its entry IN PLACE; a second
+    /// agent is appended; both entries survive.
+    #[tokio::test]
+    async fn hermes_install_updates_an_entry_and_keeps_the_others() {
+        let home = tempfile::tempdir().unwrap();
+        write_agent_files(
+            &hermes_agent(),
+            hermes_raw(),
+            "hermes",
+            home.path(),
+            None,
+            None,
+            "src-1",
+            "body-1",
+            "v1",
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        write_agent_files(
+            &hermes_agent_two(),
+            hermes_raw_two(),
+            "hermes",
+            home.path(),
+            None,
+            None,
+            "src-2",
+            "body-2",
+            "v1",
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+
+        let roster_path = hermes_roster_file(home.path());
+        assert_eq!(read_roster_at(&roster_path).await.len(), 2);
+
+        // Re-install agent one with a changed description → its entry is
+        // replaced, agent two's entry is untouched, and the order holds.
+        let changed = hermes_raw().replace("Runs email campaigns.", "Runs email campaigns (v2).");
+        write_agent_files(
+            &hermes_agent(),
+            &changed,
+            "hermes",
+            home.path(),
+            None,
+            None,
+            "src-1b",
+            "body-1b",
+            "v2",
+            "2026-12-01T01:00:00Z",
+        )
+        .await
+        .unwrap();
+
+        let after = read_roster_at(&roster_path).await;
+        assert_eq!(after.len(), 2, "no duplicate entry");
+        assert_eq!(after[0]["slug"], "email-marketing-strategist");
+        assert_eq!(after[0]["description"], "Runs email campaigns (v2).");
+        assert_eq!(after[1]["slug"], "seo-analyst");
+        assert_eq!(after[1]["description"], "Analyses search performance.");
+    }
+
+    /// Uninstall removes ONLY this agent's entry; the plugin scaffold stays
+    /// (Hermes keeps working with a partial roster).
+    #[tokio::test]
+    async fn hermes_uninstall_removes_the_entry_and_keeps_the_scaffold() {
+        let home = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        write_agent_files(
+            &hermes_agent(),
+            hermes_raw(),
+            "hermes",
+            home.path(),
+            None,
+            None,
+            "src-1",
+            "body-1",
+            "v1",
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        write_agent_files(
+            &hermes_agent_two(),
+            hermes_raw_two(),
+            "hermes",
+            home.path(),
+            None,
+            None,
+            "src-2",
+            "body-2",
+            "v1",
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+
+        remove_agent_files(
+            &hermes_agent(),
+            hermes_raw(),
+            "hermes",
+            home.path(),
+            None,
+            None,
+            backups.path(),
+            "2026-12-01T02:00:00Z",
+        )
+        .await
+        .unwrap();
+
+        let roster = read_roster_at(&hermes_roster_file(home.path())).await;
+        assert_eq!(roster.len(), 1, "only this agent's entry is removed");
+        assert_eq!(roster[0]["slug"], "seo-analyst");
+        // The scaffold survives so the plugin keeps loading.
+        let dir = hermes_plugin_dir(home.path());
+        assert!(dir.join("plugin.yaml").exists());
+        assert!(dir.join("__init__.py").exists());
+    }
+
+    /// Uninstalling the last agent leaves an EMPTY roster, not a deleted
+    /// plugin — the plugin stays loadable.
+    #[tokio::test]
+    async fn hermes_uninstall_of_the_last_agent_leaves_an_empty_roster() {
+        let home = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        write_agent_files(
+            &hermes_agent(),
+            hermes_raw(),
+            "hermes",
+            home.path(),
+            None,
+            None,
+            "src-1",
+            "body-1",
+            "v1",
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+
+        remove_agent_files(
+            &hermes_agent(),
+            hermes_raw(),
+            "hermes",
+            home.path(),
+            None,
+            None,
+            backups.path(),
+            "2026-12-01T02:00:00Z",
+        )
+        .await
+        .unwrap();
+
+        let roster = read_roster_at(&hermes_roster_file(home.path())).await;
+        assert!(roster.is_empty(), "roster is empty, not deleted");
+        assert!(hermes_plugin_dir(home.path()).join("plugin.yaml").exists());
+    }
+
+    /// Two agents sharing ONE destination must reconcile independently:
+    /// changing one agent's entry leaves the other `Current`.
+    #[tokio::test]
+    async fn hermes_reconcile_separates_two_agents_sharing_one_dest() {
+        let home = tempfile::tempdir().unwrap();
+        let rec_a = write_agent_files(
+            &hermes_agent(),
+            hermes_raw(),
+            "hermes",
+            home.path(),
+            None,
+            None,
+            "src-1",
+            "body-1",
+            "v1",
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        let rec_b = write_agent_files(
+            &hermes_agent_two(),
+            hermes_raw_two(),
+            "hermes",
+            home.path(),
+            None,
+            None,
+            "src-2",
+            "body-2",
+            "v1",
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        // Both rows point at the SAME file, but each records its OWN entry's
+        // hash — the whole-file hash model cannot be used here.
+        assert_eq!(rec_a.dest, rec_b.dest);
+        assert_ne!(rec_a.rendered_hash, rec_b.rendered_hash);
+
+        let roster_path = hermes_roster_file(home.path());
+
+        // Both entries reconcile as Current.
+        let hash_a = plugin_entry_disk_hash(
+            &roster_path,
+            "marketing-email-strategist",
+            Some("email-marketing-strategist"),
+        )
+        .await;
+        assert_eq!(hash_a.as_deref(), Some(rec_a.rendered_hash.as_str()));
+        let hash_b = plugin_entry_disk_hash(&roster_path, "seo-analyst", Some("seo-analyst")).await;
+        assert_eq!(hash_b.as_deref(), Some(rec_b.rendered_hash.as_str()));
+        assert_eq!(
+            classify(
+                hash_a.as_deref(),
+                &rec_a.rendered_hash,
+                &rec_a.source_hash,
+                Some(rec_a.source_hash.as_str())
+            ),
+            InstallState::Current
+        );
+        assert_eq!(
+            classify(
+                hash_b.as_deref(),
+                &rec_b.rendered_hash,
+                &rec_b.source_hash,
+                Some(rec_b.source_hash.as_str())
+            ),
+            InstallState::Current
+        );
+
+        // Edit agent A's entry on disk → A is Modified, B stays Current.
+        let mut roster = read_roster_at(&roster_path).await;
+        roster[0]["description"] = serde_json::Value::String("hand edited".into());
+        std::fs::write(&roster_path, serde_json::to_vec_pretty(&roster).unwrap()).unwrap();
+
+        let hash_a2 = plugin_entry_disk_hash(
+            &roster_path,
+            "marketing-email-strategist",
+            Some("email-marketing-strategist"),
+        )
+        .await;
+        let hash_b2 =
+            plugin_entry_disk_hash(&roster_path, "seo-analyst", Some("seo-analyst")).await;
+        assert_eq!(
+            classify(
+                hash_a2.as_deref(),
+                &rec_a.rendered_hash,
+                &rec_a.source_hash,
+                Some(rec_a.source_hash.as_str())
+            ),
+            InstallState::Modified
+        );
+        assert_eq!(
+            classify(
+                hash_b2.as_deref(),
+                &rec_b.rendered_hash,
+                &rec_b.source_hash,
+                Some(rec_b.source_hash.as_str())
+            ),
+            InstallState::Current,
+            "a sibling agent's edit must not mark this row modified"
+        );
+
+        // Remove agent A's entry → A is Missing (Removed), B still Current.
+        let mut roster = read_roster_at(&roster_path).await;
+        roster.retain(|e| e["slug"] != "email-marketing-strategist");
+        std::fs::write(&roster_path, serde_json::to_vec_pretty(&roster).unwrap()).unwrap();
+
+        let hash_a3 = plugin_entry_disk_hash(
+            &roster_path,
+            "marketing-email-strategist",
+            Some("email-marketing-strategist"),
+        )
+        .await;
+        let hash_b3 =
+            plugin_entry_disk_hash(&roster_path, "seo-analyst", Some("seo-analyst")).await;
+        assert!(hash_a3.is_none(), "the entry is gone from the roster");
+        assert_eq!(
+            classify(
+                hash_a3.as_deref(),
+                &rec_a.rendered_hash,
+                &rec_a.source_hash,
+                Some(rec_a.source_hash.as_str())
+            ),
+            InstallState::Removed
+        );
+        assert_eq!(
+            classify(
+                hash_b3.as_deref(),
+                &rec_b.rendered_hash,
+                &rec_b.source_hash,
+                Some(rec_b.source_hash.as_str())
+            ),
+            InstallState::Current
+        );
+    }
+
+    /// A plugin-kind tool's candidate destination is the single shared roster
+    /// file — not a per-agent file.
+    #[test]
+    fn hermes_candidate_dest_is_the_shared_roster() {
+        let home = Path::new("/home/u");
+        let dests = candidate_dests(&hermes_agent(), hermes_raw(), "hermes", home, None).unwrap();
+        assert_eq!(
+            dests,
+            vec![PathBuf::from(
+                "/home/u/.hermes/plugins/agency-agents-router/data/agents.json"
+            )]
+        );
+    }
+
+    /// The roster file's BYTE format must match what the catalog's own builder
+    /// script writes, because the plugin reads it with `json.loads` and the
+    /// upstream tooling round-trips it: 2-space indent, a trailing newline,
+    /// and raw (not `\uXXXX`-escaped) UTF-8 for emoji.
+    #[tokio::test]
+    async fn hermes_roster_file_uses_the_upstream_json_format() {
+        let home = tempfile::tempdir().unwrap();
+        write_agent_files(
+            &hermes_agent(),
+            hermes_raw(),
+            "hermes",
+            home.path(),
+            None,
+            None,
+            "src-1",
+            "body-1",
+            "v1",
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+
+        let bytes = std::fs::read(hermes_roster_file(home.path())).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.starts_with("[\n  {\n    \"slug\""), "2-space indent");
+        assert!(text.ends_with("\n]\n"), "trailing newline");
+        // The emoji is written as raw UTF-8, not an escaped surrogate pair —
+        // `json.dumps(..., ensure_ascii=False)` in the upstream builder.
+        assert!(
+            text.contains('\u{1F4E7}'),
+            "emoji must be raw UTF-8, not \\uXXXX-escaped"
+        );
+        assert!(!text.contains("\\ud83d"), "no escaped surrogates");
+        // And it parses back to the same roster.
+        let parsed: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["slug"], "email-marketing-strategist");
     }
 }

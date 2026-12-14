@@ -34,7 +34,8 @@ export interface ToolMeta {
   /** Renderer contract: same `format` ⇒ byte-identical output. */
   format?: string;
   /** Install mechanism (upstream truth): "per-agent" | "roster" | "plugin".
-      A "plugin" tool (e.g. Hermes) is never app-installable — the CLI owns it. */
+      A "plugin" tool (e.g. Hermes) installs ONE router plugin whose shared
+      roster holds every agent, rather than N rendered files. */
   installKind?: string;
   slugFrom?: string | null;
   slugPrefix?: string;
@@ -52,6 +53,7 @@ const IMPLEMENTED_FORMATS = new Set([
   "cursor-mdc",
   "opencode-md",
   "skill-md",
+  "hermes-router-plugin",
 ]);
 
 // Brand marks (Lobe Icons, MIT) — monochrome SVG keyed by filename stem.
@@ -80,9 +82,13 @@ export function toolMeta(id: string): ToolMeta | null {
   return BY_ID.get(id) ?? null;
 }
 
-/** Whether this app ships a native renderer for the tool's format. */
+/** Whether this app ships a native renderer for the tool's format.
+ *
+ *  `installKind` selects WHICH install mechanism the app uses for a tool we
+ *  can render — it does not gate installability. A "plugin" tool (Hermes)
+ *  installs one router plugin whose shared roster holds every agent, rather
+ *  than N rendered files; the backend branches on it. */
 export function isInstallable(t: ToolMeta): boolean {
-  if (t.installKind === "plugin") return false;
   return t.format != null && IMPLEMENTED_FORMATS.has(t.format);
 }
 

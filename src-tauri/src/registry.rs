@@ -27,6 +27,7 @@ const IMPLEMENTED_FORMATS: &[&str] = &[
     "cursor-mdc",
     "opencode-md",
     "skill-md",
+    "hermes-router-plugin",
 ];
 
 /// Scope capabilities — whether a tool can deploy user-globally and/or per-project.
@@ -123,18 +124,24 @@ impl ToolMeta {
     pub fn supports_project(&self) -> bool {
         self.scope.as_ref().is_some_and(|s| s.project)
     }
-    /// Installable in this app: we ship a native renderer for its `format` AND it
-    /// installs as per-agent/roster files. Aggregate `plugin` integrations (e.g.
-    /// Hermes) install one router plugin, not per-agent files — the CLI owns them,
-    /// so they're never app-installable even if a renderer existed. (per-agent,
-    /// roster, or a missing kind all fall through to the format check.)
+    /// Installable in this app: we ship a native renderer for its `format`.
+    /// The catalog is upstream truth; renderer coverage is our concern, so the
+    /// installability of a tool is DERIVED from the format list above.
+    ///
+    /// The `installKind` ("per-agent" / "roster" / "plugin") selects WHICH
+    /// install mechanism the app uses for a tool we can render — it does not
+    /// gate installability. A "plugin" tool (Hermes) installs one router
+    /// plugin whose shared roster holds every agent, rather than N rendered
+    /// files; the install layer branches on it.
     pub fn installable(&self) -> bool {
-        if self.install_kind.as_deref() == Some("plugin") {
-            return false;
-        }
         self.format
             .as_deref()
             .is_some_and(|f| IMPLEMENTED_FORMATS.contains(&f))
+    }
+    /// Whether this tool installs as a router PLUGIN (one shared roster)
+    /// rather than as per-agent files.
+    pub fn is_plugin_kind(&self) -> bool {
+        self.install_kind.as_deref() == Some("plugin")
     }
 }
 
@@ -220,11 +227,21 @@ mod tests {
     }
 
     #[test]
-    fn plugin_tools_are_never_installable() {
-        // Hermes installs ONE router plugin (installKind "plugin"), not per-agent
-        // files — recognized-only / CLI-only regardless of renderer coverage.
+    fn plugin_tools_are_installable_via_the_plugin_installer() {
+        // Hermes installs ONE router plugin (installKind "plugin") whose shared
+        // roster holds every agent — not per-agent files. The app ships a
+        // renderer for its format, so it IS installable; the install layer
+        // branches on the kind.
         let h = get("hermes").expect("hermes in the refreshed catalog");
         assert_eq!(h.install_kind.as_deref(), Some("plugin"));
-        assert!(!h.installable(), "a plugin tool is never app-installable");
+        assert!(h.is_plugin_kind());
+        assert!(
+            h.installable(),
+            "a plugin-kind tool with a renderer is installable"
+        );
+        assert_eq!(h.format.as_deref(), Some("hermes-router-plugin"));
+        // Plugin tools are user-scope only (the plugin lives in ~/.hermes).
+        assert!(h.supports_user());
+        assert!(!h.supports_project());
     }
 }
